@@ -1,0 +1,1073 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import {
+  getFirestore,
+  collection,
+  doc,
+  setDoc,
+  onSnapshot,
+  addDoc,
+  updateDoc,
+  deleteDoc,
+  writeBatch,
+  getDocs
+} from 'firebase/firestore';
+import {
+  getAuth,
+  signInAnonymously,
+  onAuthStateChanged,
+  signInWithCustomToken
+} from 'firebase/auth';
+import {
+  Trophy,
+  Users,
+  Calendar,
+  BarChart2,
+  Settings,
+  Plus,
+  Trash2,
+  Check,
+  AlertCircle,
+  Shield,
+  Zap
+} from 'lucide-react';
+
+// --- Configuration & Firebase Setup ---
+const firebaseConfig =
+  typeof __firebase_config !== 'undefined'
+    ? JSON.parse(__firebase_config)
+    : {
+        apiKey: 'YOUR_API_KEY',
+        authDomain: 'YOUR_AUTH_DOMAIN',
+        projectId: 'YOUR_PROJECT_ID',
+        storageBucket: 'YOUR_STORAGE_BUCKET',
+        messagingSenderId: 'YOUR_MESSAGING_SENDER_ID',
+        appId: 'YOUR_APP_ID'
+      };
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId =
+  typeof __app_id !== 'undefined' ? __app_id : 'tournament-manager-pro';
+
+const App = () => {
+  const [user, setUser] = useState(null);
+  const [currentPage, setCurrentPage] = useState('home');
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [toast, setToast] = useState(null);
+
+  const [settings, setSettings] = useState({
+    name: 'بطولة الحريفة',
+    type: 'league',
+    news: 'مرحباً بكم في البطولة - بانتظار بدء المنافسات!',
+    adminPassword: '1234'
+  });
+
+  const [players, setPlayers] = useState([]);
+  const [matches, setMatches] = useState([]);
+  const [submissions, setSubmissions] = useState([]);
+
+  // --- Auth Logic ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (
+          typeof __initial_auth_token !== 'undefined' &&
+          __initial_auth_token
+        ) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error('Auth Error:', error);
+        try {
+          await signInAnonymously(auth);
+        } catch (err) {
+          console.error('Anonymous Auth Error:', err);
+        }
+      }
+    };
+
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // --- Firestore Data Sync ---
+  useEffect(() => {
+    if (!user) return;
+
+    const publicPath = ['artifacts', appId, 'public', 'data'];
+
+    const unsubSettings = onSnapshot(
+      doc(db, ...publicPath, 'settings'),
+      (snapshot) => {
+        if (snapshot.exists()) {
+          setSettings(snapshot.data());
+        } else {
+          setDoc(doc(db, ...publicPath, 'settings'), settings).catch((err) =>
+            console.error('Create settings error:', err)
+          );
+        }
+      },
+      (err) => console.error('Settings sync error:', err)
+    );
+
+    const unsubPlayers = onSnapshot(
+      collection(db, ...publicPath, 'players'),
+      (snap) => {
+        setPlayers(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      },
+      (err) => console.error('Players sync error:', err)
+    );
+
+    const unsubMatches = onSnapshot(
+      collection(db, ...publicPath, 'matches'),
+      (snap) => {
+        setMatches(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      },
+      (err) => console.error('Matches sync error:', err)
+    );
+
+    const unsubSubmissions = onSnapshot(
+      collection(db, ...publicPath, 'submissions'),
+      (snap) => {
+        setSubmissions(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+      },
+      (err) => console.error('Submissions sync error:', err)
+    );
+
+    return () => {
+      unsubSettings();
+      unsubPlayers();
+      unsubMatches();
+      unsubSubmissions();
+    };
+  }, [user]);
+
+  // --- Helpers ---
+  const showToast = (msg, type = 'success') => {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 3000);
+  };
+
+  const getPlayerName = (id) => {
+    if (id === 'bye') return 'تأهل تلقائي (Bye)';
+    return players.find((p) => p.id === id)?.name || 'لاعب مجهول';
+  };
+
+  const publicDataPath = ['artifacts', appId, 'public', 'data'];
+
+  // --- Calculations ---
+  const standings = useMemo(() => {
+    if (settings.type !== 'league') return [];
+
+    const stats = {};
+    players.forEach((p) => {
+      stats[p.id] = {
+        id: p.id,
+        name: p.name,
+        played: 0,
+        won: 0,
+        drawn: 0,
+        lost: 0,
+        goalsFor: 0,
+        goalsAgainst: 0,
+        goalDiff: 0,
+        points: 0
+      };
+    });
+
+    matches
+      .filter(
+        (m) =>
+          m.status === 'finished' &&
+          typeof m.s1 === 'number' &&
+          typeof m.s2 === 'number'
+      )
+      .forEach((m) => {
+        if (stats[m.p1Id] && stats[m.p2Id]) {
+          stats[m.p1Id].played += 1;
+          stats[m.p2Id].played += 1;
+
+          stats[m.p1Id].goalsFor += m.s1;
+          stats[m.p1Id].goalsAgainst += m.s2;
+          stats[m.p2Id].goalsFor += m.s2;
+          stats[m.p2Id].goalsAgainst += m.s1;
+
+          if (m.s1 > m.s2) {
+            stats[m.p1Id].won += 1;
+            stats[m.p1Id].points += 3;
+            stats[m.p2Id].lost += 1;
+          } else if (m.s1 < m.s2) {
+            stats[m.p2Id].won += 1;
+            stats[m.p2Id].points += 3;
+            stats[m.p1Id].lost += 1;
+          } else {
+            stats[m.p1Id].drawn += 1;
+            stats[m.p1Id].points += 1;
+            stats[m.p2Id].drawn += 1;
+            stats[m.p2Id].points += 1;
+          }
+        }
+      });
+
+    Object.values(stats).forEach((s) => {
+      s.goalDiff = s.goalsFor - s.goalsAgainst;
+    });
+
+    return Object.values(stats).sort(
+      (a, b) =>
+        b.points - a.points ||
+        b.goalDiff - a.goalDiff ||
+        b.goalsFor - a.goalsFor ||
+        a.name.localeCompare(b.name, 'ar')
+    );
+  }, [players, matches, settings.type]);
+
+  // --- Admin Actions ---
+  const handleAdminLogin = (e) => {
+    e.preventDefault();
+    const pwd = e.target.password.value;
+
+    if (pwd === settings.adminPassword) {
+      setIsAdmin(true);
+      setCurrentPage('admin');
+      showToast('مرحباً بك أيها المدير!');
+    } else {
+      showToast('كلمة السر خاطئة!', 'error');
+    }
+  };
+
+  const handleAdminLogout = () => {
+    setIsAdmin(false);
+    setCurrentPage('home');
+    showToast('تم تسجيل خروج المدير');
+  };
+
+  const generateTournament = async () => {
+    if (players.length < 2) {
+      return showToast('تحتاج لاعبين على الأقل!', 'error');
+    }
+
+    try {
+      const batch = writeBatch(db);
+
+      matches.forEach((m) => {
+        batch.delete(doc(db, ...publicDataPath, 'matches', m.id));
+      });
+
+      submissions.forEach((s) => {
+        batch.delete(doc(db, ...publicDataPath, 'submissions', s.id));
+      });
+
+      if (settings.type === 'league') {
+        players.forEach((p1, i) => {
+          players.slice(i + 1).forEach((p2) => {
+            const matchRef = doc(collection(db, ...publicDataPath, 'matches'));
+            batch.set(matchRef, {
+              p1Id: p1.id,
+              p2Id: p2.id,
+              s1: 0,
+              s2: 0,
+              status: 'pending',
+              round: 1,
+              createdAt: Date.now()
+            });
+          });
+        });
+      } else {
+        const shuffled = [...players].sort(() => Math.random() - 0.5);
+        for (let i = 0; i < shuffled.length; i += 2) {
+          const matchRef = doc(collection(db, ...publicDataPath, 'matches'));
+          if (i + 1 < shuffled.length) {
+            batch.set(matchRef, {
+              p1Id: shuffled[i].id,
+              p2Id: shuffled[i + 1].id,
+              s1: 0,
+              s2: 0,
+              status: 'pending',
+              round: 1,
+              createdAt: Date.now()
+            });
+          } else {
+            batch.set(matchRef, {
+              p1Id: shuffled[i].id,
+              p2Id: 'bye',
+              s1: 1,
+              s2: 0,
+              status: 'finished',
+              round: 1,
+              createdAt: Date.now()
+            });
+          }
+        }
+      }
+
+      await batch.commit();
+      showToast('تم توليد جدول المباريات بنجاح');
+    } catch (error) {
+      console.error('Generate tournament error:', error);
+      showToast('حدث خطأ أثناء توليد البطولة', 'error');
+    }
+  };
+
+  const approveScore = async (sub) => {
+    try {
+      await updateDoc(
+        doc(db, ...publicDataPath, 'matches', sub.matchId),
+        {
+          s1: Number(sub.s1),
+          s2: Number(sub.s2),
+          status: 'finished'
+        }
+      );
+
+      await deleteDoc(doc(db, ...publicDataPath, 'submissions', sub.id));
+      showToast('تم اعتماد النتيجة');
+    } catch (error) {
+      console.error('Approve score error:', error);
+      showToast('تعذر اعتماد النتيجة', 'error');
+    }
+  };
+
+  const rejectScore = async (subId) => {
+    try {
+      await deleteDoc(doc(db, ...publicDataPath, 'submissions', subId));
+      showToast('تم رفض النتيجة');
+    } catch (error) {
+      console.error('Reject score error:', error);
+      showToast('تعذر رفض النتيجة', 'error');
+    }
+  };
+
+  const resetTournament = async () => {
+    const ok = window.confirm('سيتم حذف جميع المباريات والنتائج المرسلة، هل أنت متأكد؟');
+    if (!ok) return;
+
+    try {
+      const matchesSnap = await getDocs(collection(db, ...publicDataPath, 'matches'));
+      const submissionsSnap = await getDocs(
+        collection(db, ...publicDataPath, 'submissions')
+      );
+
+      const batch = writeBatch(db);
+
+      matchesSnap.forEach((d) => {
+        batch.delete(d.ref);
+      });
+
+      submissionsSnap.forEach((d) => {
+        batch.delete(d.ref);
+      });
+
+      await batch.commit();
+      showToast('تم تصفير البطولة');
+    } catch (error) {
+      console.error('Reset tournament error:', error);
+      showToast('حدث خطأ أثناء تصفير البطولة', 'error');
+    }
+  };
+
+  const Nav = () => (
+    <nav className="bg-slate-900 border-b border-slate-800 sticky top-0 z-50">
+      <div className="max-w-7xl mx-auto px-4 flex justify-between h-16 items-center">
+        <div className="flex items-center gap-2">
+          <Trophy className="text-blue-500" size={28} />
+          <span className="text-xl font-black text-white">{settings.name}</span>
+        </div>
+
+        <div className="hidden md:flex gap-4">
+          {['home', 'matches', 'standings', 'participants', 'submit-result'].map(
+            (p) => (
+              <button
+                key={p}
+                onClick={() => setCurrentPage(p)}
+                className={`px-3 py-2 rounded-lg font-medium transition ${
+                  currentPage === p
+                    ? 'bg-blue-600 text-white'
+                    : 'text-gray-400 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                {p === 'home'
+                  ? 'الرئيسية'
+                  : p === 'matches'
+                  ? 'المباريات'
+                  : p === 'standings'
+                  ? 'الترتيب'
+                  : p === 'participants'
+                  ? 'المشاركين'
+                  : 'إرسال النتائج'}
+              </button>
+            )
+          )}
+
+          <button
+            onClick={() => setCurrentPage(isAdmin ? 'admin' : 'admin-login')}
+            className={`px-3 py-2 rounded-lg font-bold transition ${
+              isAdmin
+                ? 'text-rose-400 bg-rose-400/10'
+                : 'text-emerald-400 bg-emerald-400/10'
+            }`}
+          >
+            {isAdmin ? 'الإدارة' : 'دخول المدير'}
+          </button>
+        </div>
+
+        <div className="md:hidden">
+          <select
+            value={currentPage}
+            onChange={(e) => setCurrentPage(e.target.value)}
+            className="bg-slate-800 text-white rounded p-2 text-sm"
+          >
+            <option value="home">الرئيسية</option>
+            <option value="matches">المباريات</option>
+            <option value="standings">الترتيب</option>
+            <option value="participants">المشاركين</option>
+            <option value="submit-result">إرسال النتائج</option>
+            <option value="admin-login">المدير</option>
+            {isAdmin && <option value="admin">لوحة الإدارة</option>}
+          </select>
+        </div>
+      </div>
+    </nav>
+  );
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center">
+        <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-blue-500"></div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-200 font-sans" dir="rtl">
+      <Nav />
+
+      <div className="bg-blue-600 overflow-hidden py-2 shadow-inner">
+        <div className="animate-pulse flex justify-center items-center gap-2 whitespace-nowrap text-sm font-bold text-white px-4">
+          <Zap size={14} fill="currentColor" /> {settings.news}
+        </div>
+      </div>
+
+      <main className="max-w-7xl mx-auto px-4 py-8">
+        {toast && (
+          <div
+            className={`fixed bottom-8 left-1/2 -translate-x-1/2 z-[100] px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-2 border ${
+              toast.type === 'error'
+                ? 'bg-rose-600 border-rose-400'
+                : 'bg-emerald-600 border-emerald-400'
+            }`}
+          >
+            {toast.type === 'error' ? <AlertCircle size={20} /> : <Check size={20} />}
+            <span className="font-bold">{toast.msg}</span>
+          </div>
+        )}
+
+        {currentPage === 'home' && (
+          <div className="text-center py-20 space-y-8">
+            <div className="relative inline-block">
+              <Trophy
+                size={120}
+                className="text-yellow-500 mx-auto drop-shadow-[0_0_25px_rgba(234,179,8,0.5)]"
+              />
+            </div>
+
+            <h1 className="text-5xl md:text-7xl font-black text-white tracking-tighter">
+              {settings.name}
+            </h1>
+
+            <p className="text-xl text-slate-400 max-w-2xl mx-auto leading-relaxed">
+              استعد للمنافسة! أقوى البطولات تحت إدارة احترافية ونظام دقيق.
+              تابع المباريات والنتائج والترتيب في الوقت الفعلي.
+            </p>
+
+            <div className="flex flex-wrap justify-center gap-4">
+              <button
+                onClick={() => setCurrentPage('matches')}
+                className="px-8 py-4 bg-blue-600 hover:bg-blue-500 text-white rounded-full font-black text-xl shadow-xl transition"
+              >
+                جدول المباريات
+              </button>
+
+              <button
+                onClick={() => setCurrentPage('standings')}
+                className="px-8 py-4 bg-slate-800 hover:bg-slate-700 text-white rounded-full font-black text-xl border border-slate-700 transition"
+              >
+                جدول الترتيب
+              </button>
+
+              <button
+                onClick={() => setCurrentPage('submit-result')}
+                className="px-8 py-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-full font-black text-xl shadow-xl transition"
+              >
+                إرسال النتائج
+              </button>
+            </div>
+          </div>
+        )}
+
+        {currentPage === 'matches' && (
+          <div className="space-y-6">
+            <div className="flex justify-between items-center gap-4 flex-wrap">
+              <h2 className="text-3xl font-bold text-white flex items-center gap-2">
+                <Calendar /> جدول المباريات
+              </h2>
+
+              <div className="px-3 py-1 bg-blue-500/10 text-blue-400 border border-blue-400/20 rounded-full text-xs font-bold uppercase tracking-widest">
+                {settings.type === 'league' ? 'نظام دوري' : 'نظام إقصاء'}
+              </div>
+            </div>
+
+            <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {matches.length === 0 ? (
+                <div className="col-span-full py-20 text-center text-slate-500 border-2 border-dashed border-slate-800 rounded-3xl">
+                  لا توجد مباريات مجدولة حالياً. بانتظار المدير لتوليد القرعة.
+                </div>
+              ) : (
+                matches.map((m) => (
+                  <div
+                    key={m.id}
+                    className={`p-6 rounded-2xl border transition ${
+                      m.status === 'finished'
+                        ? 'bg-slate-900 border-emerald-500/30'
+                        : 'bg-slate-900 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-4 mb-4">
+                      <div className="flex-1 text-center font-bold text-lg truncate">
+                        {getPlayerName(m.p1Id)}
+                      </div>
+
+                      <div className="flex flex-col items-center px-4 py-2 bg-slate-800 rounded-xl min-w-[90px]">
+                        {m.status === 'finished' ? (
+                          <div className="text-2xl font-black text-white">
+                            {m.s1} - {m.s2}
+                          </div>
+                        ) : (
+                          <div className="text-xs font-bold text-slate-500 uppercase">
+                            VS
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex-1 text-center font-bold text-lg truncate">
+                        {getPlayerName(m.p2Id)}
+                      </div>
+                    </div>
+
+                    {m.p2Id === 'bye' && (
+                      <div className="text-center text-emerald-400 text-sm font-bold">
+                        تأهل تلقائي
+                      </div>
+                    )}
+
+                    {m.status !== 'finished' && m.p2Id !== 'bye' && (
+                      <button
+                        onClick={() => setCurrentPage('submit-result')}
+                        className="w-full py-2 bg-blue-500/10 text-blue-400 hover:bg-blue-500 hover:text-white rounded-lg text-sm font-bold transition border border-blue-400/20"
+                      >
+                        إرسال نتيجة
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {currentPage === 'standings' && (
+          <div className="space-y-6">
+            <h2 className="text-3xl font-bold text-white flex items-center gap-2">
+              <BarChart2 /> جدول الترتيب
+            </h2>
+
+            {settings.type === 'league' ? (
+              <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900">
+                <table className="w-full text-right min-w-[700px]">
+                  <thead className="bg-slate-800/50 text-slate-400 text-xs font-black uppercase tracking-widest">
+                    <tr>
+                      <th className="p-4">#</th>
+                      <th className="p-4">اللاعب</th>
+                      <th className="p-4 text-center">لعب</th>
+                      <th className="p-4 text-center">فوز</th>
+                      <th className="p-4 text-center">تعادل</th>
+                      <th className="p-4 text-center">خسارة</th>
+                      <th className="p-4 text-center">له</th>
+                      <th className="p-4 text-center">عليه</th>
+                      <th className="p-4 text-center">+/-</th>
+                      <th className="p-4 text-center text-blue-400">نقاط</th>
+                    </tr>
+                  </thead>
+
+                  <tbody className="divide-y divide-slate-800">
+                    {standings.length === 0 ? (
+                      <tr>
+                        <td colSpan="10" className="p-8 text-center text-slate-500">
+                          لا يوجد ترتيب حتى الآن.
+                        </td>
+                      </tr>
+                    ) : (
+                      standings.map((s, i) => (
+                        <tr key={s.id} className={i === 0 ? 'bg-blue-500/5' : ''}>
+                          <td className="p-4 font-bold">{i + 1}</td>
+                          <td className="p-4 font-black text-white">{s.name}</td>
+                          <td className="p-4 text-center">{s.played}</td>
+                          <td className="p-4 text-center text-emerald-500 font-bold">
+                            {s.won}
+                          </td>
+                          <td className="p-4 text-center text-slate-400">{s.drawn}</td>
+                          <td className="p-4 text-center text-rose-500">{s.lost}</td>
+                          <td className="p-4 text-center">{s.goalsFor}</td>
+                          <td className="p-4 text-center">{s.goalsAgainst}</td>
+                          <td className="p-4 text-center">{s.goalDiff}</td>
+                          <td className="p-4 text-center text-blue-400 font-black text-lg">
+                            {s.points}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="bg-slate-900 p-12 rounded-3xl border border-slate-800 text-center">
+                <Trophy className="mx-auto text-slate-700 mb-4" size={48} />
+                <h3 className="text-xl font-bold">لا يوجد جدول ترتيب لنظام الإقصاء</h3>
+                <p className="text-slate-500">تابع المواجهات مباشرة من صفحة المباريات.</p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {currentPage === 'participants' && (
+          <div className="space-y-6">
+            <h2 className="text-3xl font-bold text-white flex items-center gap-2">
+              <Users /> قائمة المشاركين
+            </h2>
+
+            {players.length === 0 ? (
+              <div className="bg-slate-900 p-12 rounded-3xl border border-slate-800 text-center text-slate-500">
+                لا يوجد لاعبين مضافين حتى الآن.
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-4">
+                {players.map((p) => (
+                  <div
+                    key={p.id}
+                    className="bg-slate-900 p-6 rounded-2xl border border-slate-800 flex flex-col items-center group hover:border-blue-500 transition"
+                  >
+                    <div className="w-16 h-16 bg-slate-800 rounded-full flex items-center justify-center mb-3">
+                      <Users className="text-slate-600 group-hover:text-blue-500" size={32} />
+                    </div>
+                    <div className="font-bold text-white text-center">{p.name}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {currentPage === 'submit-result' && (
+          <div className="max-w-3xl mx-auto space-y-6">
+            <div className="text-center space-y-2">
+              <h2 className="text-3xl font-black text-white">إرسال نتيجة مباراة</h2>
+              <p className="text-slate-400">
+                اختر المباراة ثم اكتب النتيجة وسيتم إرسالها للمراجعة من المشرف.
+              </p>
+            </div>
+
+            <div className="grid gap-4">
+              {matches.filter((m) => m.status !== 'finished' && m.p2Id !== 'bye')
+                .length === 0 ? (
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center text-slate-500">
+                  لا توجد مباريات متاحة لإرسال النتائج حالياً.
+                </div>
+              ) : (
+                matches
+                  .filter((m) => m.status !== 'finished' && m.p2Id !== 'bye')
+                  .map((m) => (
+                    <form
+                      key={m.id}
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const form = e.target;
+                        const s1 = parseInt(form.s1.value, 10);
+                        const s2 = parseInt(form.s2.value, 10);
+
+                        if (isNaN(s1) || isNaN(s2) || s1 < 0 || s2 < 0) {
+                          showToast('اكتب النتيجة بشكل صحيح', 'error');
+                          return;
+                        }
+
+                        try {
+                          await addDoc(
+                            collection(db, ...publicDataPath, 'submissions'),
+                            {
+                              matchId: m.id,
+                              s1,
+                              s2,
+                              timestamp: Date.now()
+                            }
+                          );
+
+                          form.reset();
+                          showToast('تم إرسال النتيجة للمراجعة');
+                        } catch (error) {
+                          console.error('Submit result error:', error);
+                          showToast('حدث خطأ أثناء إرسال النتيجة', 'error');
+                        }
+                      }}
+                      className="bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-4"
+                    >
+                      <div className="flex flex-col md:flex-row items-center justify-between gap-4">
+                        <div className="font-bold text-lg text-white text-center md:text-right flex-1">
+                          {getPlayerName(m.p1Id)}
+                        </div>
+
+                        <div className="text-slate-500 font-bold">ضد</div>
+
+                        <div className="font-bold text-lg text-white text-center md:text-left flex-1">
+                          {getPlayerName(m.p2Id)}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-4">
+                        <div>
+                          <label className="block mb-2 text-sm text-slate-400">
+                            أهداف {getPlayerName(m.p1Id)}
+                          </label>
+                          <input
+                            name="s1"
+                            type="number"
+                            min="0"
+                            required
+                            className="w-full p-3 bg-slate-800 border border-slate-700 rounded-xl outline-none focus:border-blue-500"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block mb-2 text-sm text-slate-400">
+                            أهداف {getPlayerName(m.p2Id)}
+                          </label>
+                          <input
+                            name="s2"
+                            type="number"
+                            min="0"
+                            required
+                            className="w-full p-3 bg-slate-800 border border-slate-700 rounded-xl outline-none focus:border-blue-500"
+                          />
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        className="w-full py-3 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-black transition"
+                      >
+                        إرسال النتيجة
+                      </button>
+                    </form>
+                  ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {currentPage === 'admin-login' && (
+          <div className="max-w-md mx-auto py-20">
+            <div className="bg-slate-900 p-8 rounded-3xl border border-slate-800 shadow-2xl space-y-6">
+              <div className="text-center space-y-2">
+                <Shield size={48} className="mx-auto text-rose-500" />
+                <h2 className="text-2xl font-black text-white">منطقة المشرف</h2>
+                <p className="text-slate-400 text-sm">تسجيل الدخول للمشرف فقط</p>
+              </div>
+
+              <form onSubmit={handleAdminLogin} className="space-y-4">
+                <input
+                  name="password"
+                  type="password"
+                  placeholder="كلمة المرور"
+                  className="w-full p-4 bg-slate-800 border border-slate-700 rounded-2xl focus:border-rose-500 outline-none transition font-black text-center text-xl tracking-widest"
+                />
+
+                <button
+                  type="submit"
+                  className="w-full py-4 bg-rose-600 hover:bg-rose-500 text-white rounded-2xl font-black shadow-lg transition"
+                >
+                  دخول المدير
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {currentPage === 'admin' && isAdmin && (
+          <div className="grid lg:grid-cols-3 gap-8">
+            <div className="lg:col-span-2 space-y-8">
+              <div className="bg-slate-900 p-6 rounded-3xl border border-slate-800">
+                <h3 className="text-xl font-bold mb-6 flex items-center gap-2 text-rose-400">
+                  <Calendar /> مراجعة النتائج ({submissions.length})
+                </h3>
+
+                <div className="space-y-4">
+                  {submissions.length === 0 ? (
+                    <p className="text-slate-500 text-center py-10">
+                      لا توجد نتائج بانتظار الموافقة.
+                    </p>
+                  ) : (
+                    submissions.map((sub) => {
+                      const match = matches.find((m) => m.id === sub.matchId);
+                      if (!match) return null;
+
+                      return (
+                        <div
+                          key={sub.id}
+                          className="bg-slate-800 p-4 rounded-2xl border border-slate-700 flex flex-col md:flex-row items-center justify-between gap-4"
+                        >
+                          <div className="flex items-center gap-4 flex-1 flex-wrap">
+                            <div className="text-sm font-bold truncate">
+                              {getPlayerName(match.p1Id)}{' '}
+                              <span className="text-blue-400">{sub.s1}</span>
+                            </div>
+                            <div className="text-slate-500">Vs</div>
+                            <div className="text-sm font-bold truncate">
+                              {getPlayerName(match.p2Id)}{' '}
+                              <span className="text-blue-400">{sub.s2}</span>
+                            </div>
+                          </div>
+
+                          <div className="flex gap-2">
+                            <button
+                              onClick={() => approveScore(sub)}
+                              className="px-4 py-2 bg-emerald-600 rounded-xl text-white font-bold text-sm flex items-center gap-1"
+                            >
+                              <Check size={16} /> اعتماد
+                            </button>
+
+                            <button
+                              onClick={() => rejectScore(sub.id)}
+                              className="px-4 py-2 bg-rose-600/10 text-rose-500 rounded-xl font-bold text-sm flex items-center gap-1"
+                            >
+                              <Trash2 size={16} /> رفض
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-slate-900 p-6 rounded-3xl border border-slate-800">
+                <h3 className="text-xl font-bold mb-6 flex items-center gap-2 text-blue-400">
+                  <Settings /> إدارة البطولة
+                </h3>
+
+                <div className="grid md:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label className="text-xs font-black text-slate-500 uppercase">
+                      اسم البطولة
+                    </label>
+                    <input
+                      value={settings.name}
+                      onChange={async (e) => {
+                        const newSettings = { ...settings, name: e.target.value };
+                        setSettings(newSettings);
+                        await setDoc(
+                          doc(db, ...publicDataPath, 'settings'),
+                          newSettings
+                        );
+                      }}
+                      className="w-full p-4 bg-slate-800 border border-slate-700 rounded-2xl outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="text-xs font-black text-slate-500 uppercase">
+                      نظام البطولة
+                    </label>
+                    <select
+                      value={settings.type}
+                      onChange={async (e) => {
+                        const newSettings = { ...settings, type: e.target.value };
+                        setSettings(newSettings);
+                        await setDoc(
+                          doc(db, ...publicDataPath, 'settings'),
+                          newSettings
+                        );
+                      }}
+                      className="w-full p-4 bg-slate-800 border border-slate-700 rounded-2xl outline-none appearance-none"
+                    >
+                      <option value="league">دوري (الكل ضد الكل)</option>
+                      <option value="knockout">خروج مغلوب</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="mt-4 space-y-2">
+                  <label className="text-xs font-black text-slate-500 uppercase">
+                    الشريط الإخباري
+                  </label>
+                  <input
+                    value={settings.news}
+                    onChange={async (e) => {
+                      const newSettings = { ...settings, news: e.target.value };
+                      setSettings(newSettings);
+                      await setDoc(doc(db, ...publicDataPath, 'settings'), newSettings);
+                    }}
+                    className="w-full p-4 bg-slate-800 border border-slate-700 rounded-2xl outline-none"
+                  />
+                </div>
+
+                <div className="mt-4 space-y-2">
+                  <label className="text-xs font-black text-slate-500 uppercase">
+                    كلمة مرور المدير
+                  </label>
+                  <input
+                    value={settings.adminPassword}
+                    onChange={async (e) => {
+                      const newSettings = {
+                        ...settings,
+                        adminPassword: e.target.value
+                      };
+                      setSettings(newSettings);
+                      await setDoc(doc(db, ...publicDataPath, 'settings'), newSettings);
+                    }}
+                    className="w-full p-4 bg-slate-800 border border-slate-700 rounded-2xl outline-none"
+                  />
+                </div>
+
+                <div className="mt-6 space-y-4">
+                  <button
+                    onClick={generateTournament}
+                    className="w-full py-4 bg-blue-600 hover:bg-blue-500 text-white rounded-2xl font-black shadow-lg flex items-center justify-center gap-2"
+                  >
+                    <Zap size={20} fill="currentColor" /> توليد جدول المباريات
+                  </button>
+
+                  <button
+                    onClick={resetTournament}
+                    className="w-full py-4 bg-slate-800 hover:bg-rose-900/50 text-slate-300 hover:text-rose-400 border border-slate-700 rounded-2xl font-bold transition"
+                  >
+                    تصفير البطولة بالكامل
+                  </button>
+
+                  <button
+                    onClick={handleAdminLogout}
+                    className="w-full py-4 bg-rose-600/10 hover:bg-rose-600/20 text-rose-400 border border-rose-500/20 rounded-2xl font-bold transition"
+                  >
+                    تسجيل خروج المدير
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-slate-900 p-6 rounded-3xl border border-slate-800">
+              <h3 className="text-xl font-bold mb-6 flex items-center gap-2 text-emerald-400">
+                <Users /> إدارة اللاعبين
+              </h3>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const name = e.target.playerName.value.trim();
+
+                  if (!name) {
+                    showToast('اكتب اسم اللاعب', 'error');
+                    return;
+                  }
+
+                  try {
+                    await addDoc(collection(db, ...publicDataPath, 'players'), {
+                      name
+                    });
+                    e.target.playerName.value = '';
+                    showToast('تمت إضافة اللاعب');
+                  } catch (error) {
+                    console.error('Add player error:', error);
+                    showToast('تعذر إضافة اللاعب', 'error');
+                  }
+                }}
+                className="flex gap-2 mb-6"
+              >
+                <input
+                  name="playerName"
+                  placeholder="اسم اللاعب الجديد"
+                  className="flex-1 p-3 bg-slate-800 border border-slate-700 rounded-xl outline-none focus:border-emerald-500 transition"
+                />
+                <button
+                  type="submit"
+                  className="p-3 bg-emerald-600 rounded-xl text-white font-black"
+                >
+                  <Plus />
+                </button>
+              </form>
+
+              <div className="space-y-2 max-h-[500px] overflow-y-auto custom-scrollbar">
+                {players.length === 0 ? (
+                  <div className="text-center text-slate-500 py-8">
+                    لا يوجد لاعبين حتى الآن.
+                  </div>
+                ) : (
+                  players.map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex items-center justify-between p-3 bg-slate-800 border border-slate-700 rounded-xl"
+                    >
+                      <span className="font-bold text-sm">{p.name}</span>
+                      <button
+                        onClick={async () => {
+                          try {
+                            await deleteDoc(doc(db, ...publicDataPath, 'players', p.id));
+                            showToast('تم حذف اللاعب');
+                          } catch (error) {
+                            console.error('Delete player error:', error);
+                            showToast('تعذر حذف اللاعب', 'error');
+                          }
+                        }}
+                        className="text-rose-500 p-2 hover:bg-rose-500/10 rounded-lg transition"
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      <footer className="mt-auto py-8 text-center text-slate-600 border-t border-slate-900">
+        <p className="text-xs font-bold uppercase tracking-widest">
+          تحت إشراف: عادل ويشار | تطوير: بشار
+        </p>
+      </footer>
+
+      <style>{`
+        .custom-scrollbar::-webkit-scrollbar {
+          width: 4px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+          background: transparent;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+          background: #1e293b;
+          border-radius: 10px;
+        }
+      `}</style>
+    </div>
+  );
+};
+
+export default App;
